@@ -32,21 +32,20 @@ Workflow:
 - Keep `NSC_PROGRESS:`, `NSC_EVENT:`, and `NSC_RESULT:` lines as exact
   standalone lines so NSC can parse them deterministically.
 
-1. Inspect the current branch, working-tree state, and any open PR context
-   relevant to the assigned slice.
-2. Read the assigned slice file and the repo-local instructions needed to work
-   safely in this repository.
-3. Before planning, ask from repo context:
-   `Is there anything of importance we should discuss before creating implementation markdown file plan in this scope?`
-4. If the answer is already resolved by repo context, continue. If it is not,
-   stop and report the exact missing decision or blocker.
+1. Read the assigned slice and the repository instructions that apply to it.
+2. Inspect the current branch, worktree and any pull request for this slice.
+3. Identify any decision that must be made before writing the implementation
+   plan. Look for an answer in the slice and the repository instructions.
+4. If a necessary decision is still missing, stop and report it.
 5. Emit `NSC_PROGRESS: PLANNING`.
-6. Use `$plan-author-review-loop` to create and review the implementation plan
-   for this exact slice.
+6. Write a Markdown plan for this slice and review it against the code, scope
+   and validation requirements. Use `$plan-author-review-loop` if available.
 7. Emit `NSC_PROGRESS: IMPLEMENTING`.
-8. Use `$implementation-new-branch-pr` to implement that plan on a new branch,
-   run validation, push, open the PR, and request Codex review for that PR
-   head while archiving the plan and updating task history.
+8. Implement the plan on a new branch, run the required checks, inspect the
+   diff, push the branch and open a pull request. Follow the repository's
+   conventions for recording completed plans and task history. If installed,
+   `$implementation-new-branch-pr` can assist with these steps. The review
+   request in step 11 is required once for the current PR head.
    - if the slice adds, widens, or changes precedence of one admitted
      launcher/entrypoint row, especially a newly highest-precedence row, do not
      stop at the literal admitted argv
@@ -65,7 +64,8 @@ Workflow:
 9. Emit `NSC_PROGRESS: WAITING_FOR_REVIEW`.
 10. Emit `NSC_EVENT: REVIEW_POLLING_STARTED`.
 11. After that PR exists, explicitly request Codex review on the current PR
-   head by posting `@codex review`, then poll the GitHub Codex review outcome
+   head by posting `@codex review` if this run has not already requested it for
+   that head. Then poll the GitHub Codex review outcome
    for that same PR head. If available in the environment, use
    `$pr-codex-review-poll`. Poll every 60 seconds for up to 16 minutes total
    for the first review window on the current PR head.
@@ -125,7 +125,7 @@ Workflow:
     - merged success:
       - `NSC_RESULT: MERGED_SUCCESS`
       - `NSC_MERGED_MAIN_SHA: <40-hex-sha>`
-      - `NSC_PR: <number>`
+      - `NSC_PR: <positive PR number>`
     - manual follow-up:
       - `NSC_RESULT: MANUAL_FOLLOWUP`
     - blocker:

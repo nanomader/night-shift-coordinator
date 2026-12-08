@@ -10,7 +10,7 @@ use night_shift_coordinator::app_server::{
     AppServerClient, RunSliceRequest, RunUpdate, StartedRun, TerminalRunOutcome,
 };
 use night_shift_coordinator::cli::ScheduleMode;
-use night_shift_coordinator::error::Result;
+use night_shift_coordinator::error::{NscError, Result};
 use night_shift_coordinator::output::{OutputEvent, OutputSink};
 use night_shift_coordinator::supervisor::{SupervisorOptions, run};
 use night_shift_coordinator::terminal_result::{DebugEvent, ProgressPhase};
@@ -199,6 +199,58 @@ async fn flat_mode_rejects_local_only_slice_before_launch() {
             .iter()
             .any(|line| line.contains("slice file is missing from execution base"))
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_unusable_committed_slices_even_when_the_local_file_is_ready() {
+    use std::os::unix::fs::symlink;
+
+    let repo = init_repo_with_origin();
+    let cases = [
+        ("empty", "file is empty"),
+        ("directory", "expected a regular file"),
+        ("link", "expected a regular file"),
+    ];
+    for (folder, _) in cases {
+        let dir = repo.path().join(folder);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("01_ready.md"), "ready").unwrap();
+    }
+    fs::write(repo.path().join("empty/02_task.md"), "").unwrap();
+    let directory = repo.path().join("directory/02_task.md");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("note"), "note").unwrap();
+    let link = repo.path().join("link/02_task.md");
+    symlink("01_ready.md", &link).unwrap();
+    commit_and_push(
+        repo.path(),
+        ["empty", "directory", "link"],
+        "add task shapes",
+    );
+
+    fs::remove_dir_all(directory).unwrap();
+    fs::remove_file(link).unwrap();
+    for (folder, reason) in cases {
+        let target_root = repo.path().join(folder);
+        fs::write(target_root.join("02_task.md"), "local draft").unwrap();
+        let client = ImmediateClient::new();
+        let error = run(
+            SupervisorOptions {
+                repo_root: repo.path().to_path_buf(),
+                target_root,
+                prompt_template: "prompt".to_owned(),
+                schedule: ScheduleMode::Flat,
+            },
+            &client,
+            &mut RecordingOutput::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(client.start_count.load(Ordering::SeqCst), 0);
+        assert!(!repo.path().join(".nsc").exists());
+    }
 }
 
 #[tokio::test]
@@ -622,7 +674,8 @@ async fn attention_needed_without_progress_still_records_completed_at() {
                     .to_string(),
             });
 
-            handle.await.unwrap().unwrap();
+            let err = handle.await.unwrap().unwrap_err();
+            assert!(matches!(err, NscError::IncompleteBatch(labels) if labels == "01_first"));
         })
         .await;
 
@@ -675,7 +728,8 @@ async fn malformed_finished_markers_become_attention_and_persist_terminal_recove
                 terminal_message: "done\nNSC_RESULT: MERGED_SUCCESS\nNSC_PR: nope\n".to_string(),
             });
 
-            handle.await.unwrap().unwrap();
+            let err = handle.await.unwrap().unwrap_err();
+            assert!(matches!(err, NscError::IncompleteBatch(labels) if labels == "01_first"));
         })
         .await;
 
@@ -714,6 +768,10 @@ async fn malformed_finished_markers_become_attention_and_persist_terminal_recove
         Some(&serde_json::json!("waiting_for_merge"))
     );
     assert!(value.get("completed_at").is_some());
+    assert_eq!(
+        value["reason"],
+        "invalid terminal result markers: invalid NSC_PR value: nope"
+    );
     assert_eq!(value.get("result"), None);
     assert_eq!(value.get("pr_number"), None);
     assert_eq!(value.get("merged_main_sha"), None);
@@ -763,7 +821,7 @@ async fn later_internal_launch_failure_stops_the_run() {
     let repo = init_repo_with_origin();
     let slice_dir = repo.path().join("slices");
     fs::create_dir_all(&slice_dir).unwrap();
-    for idx in 1..=4 {
+    for idx in 1..=5 {
         fs::write(
             slice_dir.join(format!("{idx:02}_slice.md")),
             format!("slice {idx}"),
@@ -777,6 +835,7 @@ async fn later_internal_launch_failure_stops_the_run() {
             "slices/02_slice.md",
             "slices/03_slice.md",
             "slices/04_slice.md",
+            "slices/05_slice.md",
         ],
         "add slices",
     );
@@ -831,10 +890,37 @@ async fn later_internal_launch_failure_stops_the_run() {
                 terminal_message: "done".to_string(),
             });
 
+            wait_for(|| {
+                output
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.starts_with("warning:Cannot launch another slice"))
+            })
+            .await;
+            assert!(!handle.is_finished());
+            for _ in 0..2 {
+                client.complete_one(TerminalRunOutcome::FinishedPromptOwned {
+                    terminal_message: "done".to_string(),
+                });
+            }
+
             let result = handle.await.unwrap();
             assert!(result.is_err());
             let rendered = output.lines.lock().unwrap().clone();
             assert!(rendered.iter().any(|line| line.starts_with("run-stopped:")));
+            assert_eq!(start_count.load(Ordering::SeqCst), 3);
+            let records = repo
+                .path()
+                .join(".nsc/recovery")
+                .join(run_scope.file_name().unwrap());
+            for idx in 1..=3 {
+                let bytes = fs::read(records.join(format!("{idx:02}_slice.json"))).unwrap();
+                let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(record["status"], "finished_prompt_owned");
+                assert!(record["completed_at"].is_string());
+            }
         })
         .await;
 }

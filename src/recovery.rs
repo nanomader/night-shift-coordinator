@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ pub struct RecoveryRecord {
     pub worktree_path: String,
     pub thread_id: Option<String>,
     pub status: SliceStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<ProgressPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,10 +44,14 @@ pub fn write_record(
     record: &RecoveryRecord,
 ) -> Result<PathBuf> {
     let path = recovery_path(repo_root, run_scope, label);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(record)?;
-    std::fs::write(&path, format!("{json}\n"))?;
+    let directory = path
+        .parent()
+        .expect("recovery path includes a run directory");
+    std::fs::create_dir_all(directory)?;
+    // Readers and interrupted runs should see either complete version of the record.
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(&mut temporary, record)?;
+    temporary.write_all(b"\n")?;
+    temporary.persist(&path).map_err(|error| error.error)?;
     Ok(path)
 }

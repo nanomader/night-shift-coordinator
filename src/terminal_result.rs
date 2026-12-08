@@ -167,10 +167,10 @@ pub fn parse_terminal_result_markers(text: &str) -> Result<Option<TerminalResult
         if let Some(value) = line.strip_prefix("NSC_PR:") {
             saw_any_marker = true;
             let value = value.trim();
-            let parsed = value.parse::<u64>().map_err(|_| {
+            let parsed = value.parse::<std::num::NonZeroU64>().map_err(|_| {
                 NscError::InvalidTerminalResult(format!("invalid NSC_PR value: {value}"))
             })?;
-            if pr_number.replace(parsed).is_some() {
+            if pr_number.replace(parsed.get()).is_some() {
                 return Err(NscError::InvalidTerminalResult(
                     "multiple NSC_PR lines found".to_string(),
                 ));
@@ -187,6 +187,19 @@ pub fn parse_terminal_result_markers(text: &str) -> Result<Option<TerminalResult
             "marker output is missing NSC_RESULT".to_string(),
         ));
     };
+
+    if result == TerminalResultKind::MergedSuccess {
+        if merged_main_sha.is_none() {
+            return Err(NscError::InvalidTerminalResult(
+                "MERGED_SUCCESS is missing NSC_MERGED_MAIN_SHA".to_string(),
+            ));
+        }
+        if pr_number.is_none() {
+            return Err(NscError::InvalidTerminalResult(
+                "MERGED_SUCCESS is missing NSC_PR".to_string(),
+            ));
+        }
+    }
 
     Ok(Some(TerminalResultMarkers {
         result,

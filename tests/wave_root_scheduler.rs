@@ -177,7 +177,48 @@ async fn wave_roots_run_in_order_and_compose_wave_dirs() {
             terminal_message: merged_success_message(&merged_sha, 503),
         },
     ]);
-    let mut output = RecordingOutput::new();
+    struct AdvanceMainAfterFirstRoot<'a> {
+        repo: &'a Path,
+        recording: RecordingOutput,
+        second_root_base: Option<String>,
+    }
+    impl OutputSink for AdvanceMainAfterFirstRoot<'_> {
+        fn emit(&mut self, event: OutputEvent<'_>) {
+            match &event {
+                OutputEvent::WaveRootFinished { index: 1, .. } => {
+                    git_ok(
+                        self.repo,
+                        [
+                            "-c",
+                            "user.email=test@example.com",
+                            "-c",
+                            "user.name=Test User",
+                            "commit",
+                            "--allow-empty",
+                            "-m",
+                            "advance main after the first root unlocks",
+                        ],
+                    );
+                    git_ok(self.repo, ["push", "origin", "main"]);
+                }
+                OutputEvent::SliceRunning {
+                    label: "01_mix_test",
+                    worktree_path,
+                    ..
+                } => {
+                    self.second_root_base = Some(git_stdout(worktree_path, ["rev-parse", "HEAD"]));
+                }
+                _ => {}
+            }
+            self.recording.emit(event);
+        }
+    }
+
+    let mut output = AdvanceMainAfterFirstRoot {
+        repo: repo.path(),
+        recording: RecordingOutput::new(),
+        second_root_base: None,
+    };
 
     run(
         SupervisorOptions {
@@ -193,8 +234,16 @@ async fn wave_roots_run_in_order_and_compose_wave_dirs() {
     .unwrap();
 
     let starts = client.started_paths.lock().unwrap().clone();
-    let lines = output.lines.lock().unwrap().clone();
+    let lines = output.recording.lines.lock().unwrap().clone();
 
+    assert_ne!(
+        git_stdout(repo.path(), ["rev-parse", "origin/main"]),
+        merged_sha
+    );
+    assert_eq!(
+        output.second_root_base.as_deref(),
+        Some(merged_sha.as_str())
+    );
     assert_eq!(
         starts,
         vec![

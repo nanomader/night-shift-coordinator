@@ -77,8 +77,16 @@ pub fn create_worktree(
 }
 
 pub fn origin_main_contains_commit(repo_root: &Path, commit_sha: &str) -> Result<bool> {
+    base_contains_commit(repo_root, DEFAULT_BASE_REF, commit_sha)
+}
+
+pub(crate) fn base_contains_commit(
+    repo_root: &Path,
+    base_ref: &str,
+    commit_sha: &str,
+) -> Result<bool> {
     let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", commit_sha, DEFAULT_BASE_REF])
+        .args(["merge-base", "--is-ancestor", commit_sha, base_ref])
         .current_dir(repo_root)
         .output()?;
     match output.status.code() {
@@ -122,23 +130,45 @@ fn resolve_base_ref(repo_root: &Path, base_ref: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-pub fn base_ref_contains_repo_relative_path(
-    repo_root: &Path,
-    base_ref: &str,
-    repo_relative_path: &Path,
-) -> Result<bool> {
-    let object = format!("{base_ref}:{}", repo_relative_path.display());
+/// Validate the file the worker will actually read from its detached worktree.
+pub fn validate_slice_on_base(repo_root: &Path, base_ref: &str, slice_path: &Path) -> Result<()> {
     let output = Command::new("git")
-        .args(["cat-file", "-e", &object])
+        .args(["--literal-pathspecs", "ls-tree", "-lz", base_ref, "--"])
+        .arg(slice_path)
         .current_dir(repo_root)
         .output()?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(_) => Ok(false),
-        None => Err(NscError::Git(
+    if !output.status.success() {
+        return Err(NscError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        )),
+        ));
     }
+    if output.stdout.is_empty() {
+        return Err(NscError::SliceMissingOnExecutionBase {
+            slice_path: slice_path.to_path_buf(),
+            base_ref: base_ref.to_owned(),
+        });
+    }
+
+    // ls-tree -lz separates metadata from the literal path with the first tab.
+    let metadata = output
+        .stdout
+        .split(|byte| *byte == b'\t')
+        .next()
+        .unwrap_or_default();
+    let metadata = String::from_utf8_lossy(metadata);
+    let mut fields = metadata.split_ascii_whitespace();
+    let mode = fields.next();
+    let size = fields.last();
+    let reason = match (mode, size) {
+        (Some("100644" | "100755"), Some("0")) => "file is empty",
+        (Some("100644" | "100755"), Some(_)) => return Ok(()),
+        _ => "expected a regular file",
+    };
+    Err(NscError::InvalidSliceOnExecutionBase {
+        slice_path: slice_path.to_path_buf(),
+        base_ref: base_ref.to_owned(),
+        reason,
+    })
 }
 
 #[cfg(test)]
@@ -151,8 +181,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        base_ref_contains_repo_relative_path, create_worktree, origin_main_contains_commit,
-        prepare_default_base_ref, run_scope_now,
+        create_worktree, origin_main_contains_commit, prepare_default_base_ref, run_scope_now,
+        validate_slice_on_base,
     };
 
     #[test]
@@ -217,6 +247,20 @@ mod tests {
     }
 
     #[test]
+    fn ancestry_for_a_frozen_base_is_independent_of_later_fetches() {
+        let workspace = init_repo_with_origin();
+        let base = prepare_default_base_ref(&workspace.clone_repo).unwrap();
+        let later_head = advance_origin_main(&workspace.source_repo, &workspace.clone_repo);
+        assert_eq!(
+            prepare_default_base_ref(&workspace.clone_repo).unwrap(),
+            later_head
+        );
+
+        assert!(!super::base_contains_commit(&workspace.clone_repo, &base, &later_head).unwrap());
+        assert!(super::base_contains_commit(&workspace.clone_repo, &later_head, &base).unwrap());
+    }
+
+    #[test]
     fn prepare_default_base_ref_handles_rewritten_remote_main() {
         let workspace = init_repo_with_origin();
         let initial_head = git_stdout(&workspace.source_repo, ["rev-parse", "HEAD"]);
@@ -252,26 +296,18 @@ mod tests {
     }
 
     #[test]
-    fn base_ref_contains_repo_relative_path_checks_path_on_commit() {
+    fn validates_literal_slice_path_on_commit() {
         let workspace = init_repo_with_origin();
         let base_ref = prepare_default_base_ref(&workspace.clone_repo).unwrap();
+        validate_slice_on_base(&workspace.clone_repo, &base_ref, Path::new("README.md")).unwrap();
 
-        assert!(
-            base_ref_contains_repo_relative_path(
-                &workspace.clone_repo,
-                &base_ref,
-                Path::new("README.md")
-            )
-            .unwrap()
-        );
-        assert!(
-            !base_ref_contains_repo_relative_path(
-                &workspace.clone_repo,
-                &base_ref,
-                Path::new("slices/01_missing.md")
-            )
-            .unwrap()
-        );
+        // A wildcard in a prepared filename must never match another task.
+        let error = validate_slice_on_base(&workspace.clone_repo, &base_ref, Path::new("R*.md"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::NscError::SliceMissingOnExecutionBase { .. }
+        ));
     }
 
     #[test]

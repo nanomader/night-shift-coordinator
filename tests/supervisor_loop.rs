@@ -10,7 +10,7 @@ use night_shift_coordinator::app_server::{
     AppServerClient, RunSliceRequest, RunUpdate, StartedRun, TerminalRunOutcome,
 };
 use night_shift_coordinator::cli::ScheduleMode;
-use night_shift_coordinator::error::Result;
+use night_shift_coordinator::error::{NscError, Result};
 use night_shift_coordinator::output::{OutputEvent, OutputSink};
 use night_shift_coordinator::supervisor::{SupervisorOptions, run};
 #[cfg(unix)]
@@ -91,12 +91,12 @@ impl OutputSink for RecordingOutput {
 }
 
 struct FakeAppServerClient {
-    outcomes: Arc<Mutex<VecDeque<TerminalRunOutcome>>>,
+    outcomes: Arc<Mutex<VecDeque<Result<TerminalRunOutcome>>>>,
     start_count: Arc<AtomicUsize>,
 }
 
 impl FakeAppServerClient {
-    fn new(outcomes: Vec<TerminalRunOutcome>) -> Self {
+    fn new(outcomes: Vec<Result<TerminalRunOutcome>>) -> Self {
         Self {
             outcomes: Arc::new(Mutex::new(outcomes.into())),
             start_count: Arc::new(AtomicUsize::new(0)),
@@ -108,7 +108,7 @@ impl FakeAppServerClient {
 impl AppServerClient for FakeAppServerClient {
     async fn start_run(&self, _request: RunSliceRequest) -> Result<StartedRun> {
         self.start_count.fetch_add(1, Ordering::SeqCst);
-        let outcome = self.outcomes.lock().unwrap().pop_front().unwrap();
+        let outcome = self.outcomes.lock().unwrap().pop_front().unwrap()?;
         let (tx, rx) = oneshot::channel();
         let (_updates_tx, updates_rx) = mpsc::unbounded_channel::<RunUpdate>();
         let _ = tx.send(Ok(outcome));
@@ -121,11 +121,11 @@ impl AppServerClient for FakeAppServerClient {
 }
 
 #[tokio::test]
-async fn starts_next_slice_when_a_slot_frees_up() {
+async fn flat_batch_finishes_independent_slices_and_reports_all_unsuccessful_labels() {
     let repo = init_git_repo_with_origin();
     let slice_dir = repo.path().join("slices");
     fs::create_dir_all(&slice_dir).unwrap();
-    for idx in 1..=4 {
+    for idx in 1..=5 {
         fs::write(
             slice_dir.join(format!("{idx:02}_slice.md")),
             format!("slice {idx}"),
@@ -147,15 +147,21 @@ async fn starts_next_slice_when_a_slot_frees_up() {
     );
     git_ok(repo.path(), ["push", "origin", "main"]);
 
+    let finished = |message: &str| {
+        Ok(TerminalRunOutcome::FinishedPromptOwned {
+            terminal_message: message.to_string(),
+        })
+    };
     let client = FakeAppServerClient::new(vec![
-        TerminalRunOutcome::FinishedPromptOwned {
-            terminal_message: "done".to_string(),
-        };
-        4
+        Err(NscError::AppServer("launch failed".to_string())),
+        finished("NSC_RESULT: BLOCKED"),
+        finished("NSC_RESULT: STOPPED"),
+        finished("NSC_RESULT: MANUAL_FOLLOWUP"),
+        finished("done"),
     ]);
     let mut output = RecordingOutput::new();
 
-    run(
+    let err = run(
         SupervisorOptions {
             repo_root: repo.path().to_path_buf(),
             target_root: slice_dir,
@@ -166,10 +172,25 @@ async fn starts_next_slice_when_a_slot_frees_up() {
         &mut output,
     )
     .await
-    .unwrap();
+    .unwrap_err();
 
+    assert!(
+        matches!(err, NscError::IncompleteBatch(labels) if labels == "01_slice, 02_slice, 03_slice, 04_slice")
+    );
     let lines = output.lines.lock().unwrap().clone();
-    assert!(lines.iter().any(|line| line == "starting:04_slice"));
+    assert!(lines.iter().any(|line| line == "finished:05_slice"));
+    let run_dir = fs::read_dir(repo.path().join(".nsc/recovery"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run_dir.join("01_slice.json")).unwrap()).unwrap();
+    assert_eq!(record["status"], "attention_needed");
+    assert_eq!(record["reason"], "codex app-server failed: launch failed");
+    assert!(record["completed_at"].is_string());
+    assert!(record["thread_id"].is_null());
 }
 
 #[cfg(unix)]

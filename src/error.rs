@@ -54,6 +54,14 @@ pub enum NscError {
         slice_path: PathBuf,
         base_ref: String,
     },
+    #[error("invalid slice on execution base {base_ref}: {slice_path}: {reason}")]
+    InvalidSliceOnExecutionBase {
+        slice_path: PathBuf,
+        base_ref: String,
+        reason: &'static str,
+    },
+    #[error("batch finished with slices requiring attention: {0}")]
+    IncompleteBatch(String),
     #[error("wave-dir unlock failed for {wave_dir}: {reason}")]
     WaveDirUnlockFailed { wave_dir: String, reason: String },
     #[error("prompt template is unreadable: {path}: {source}")]

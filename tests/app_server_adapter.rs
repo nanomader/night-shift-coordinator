@@ -1,6 +1,4 @@
-use night_shift_coordinator::app_server::{
-    DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, TerminalRunOutcome,
-};
+use night_shift_coordinator::app_server::{DEFAULT_REASONING_EFFORT, TerminalRunOutcome};
 
 #[test]
 fn terminal_outcome_debug_representation_is_stable_enough_for_tests() {
@@ -12,7 +10,6 @@ fn terminal_outcome_debug_representation_is_stable_enough_for_tests() {
 }
 
 #[test]
-fn app_server_defaults_are_explicit() {
-    assert_eq!(DEFAULT_MODEL, "gpt-5.4");
+fn app_server_reasoning_effort_is_explicit() {
     assert_eq!(DEFAULT_REASONING_EFFORT, "high");
 }

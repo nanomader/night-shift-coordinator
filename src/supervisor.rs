@@ -20,8 +20,8 @@ use crate::terminal_result::{
 use crate::wave_dirs::{WaveDir, discover_wave_dirs};
 use crate::wave_roots::discover_wave_roots;
 use crate::worktree::{
-    base_ref_contains_repo_relative_path, create_worktree, origin_main_contains_commit,
-    prepare_default_base_ref, run_scope_now,
+    base_contains_commit, create_worktree, prepare_default_base_ref, run_scope_now,
+    validate_slice_on_base,
 };
 
 pub struct SupervisorOptions {
@@ -54,6 +54,7 @@ struct RunningSlice {
 struct RecoveryState {
     thread_id: Option<String>,
     status: SliceStatus,
+    reason: Option<String>,
     progress: Option<ProgressPhase>,
     progress_updated_at: Option<String>,
     terminal_markers: Option<TerminalResultMarkers>,
@@ -65,6 +66,30 @@ struct FlatBatchRunSummary {
     completed_slices: Vec<CompletedSlice>,
 }
 
+impl FlatBatchRunSummary {
+    fn require_flat_success(&self) -> Result<()> {
+        let mut affected = Vec::new();
+        for slice in &self.completed_slices {
+            match &slice.outcome {
+                CompletedSliceOutcome::AttentionNeeded { .. } => {
+                    affected.push(slice.output_label.as_str())
+                }
+                CompletedSliceOutcome::FinishedPromptOwned {
+                    terminal_markers: Some(markers),
+                } if markers.result != TerminalResultKind::MergedSuccess => {
+                    affected.push(slice.output_label.as_str())
+                }
+                _ => {}
+            }
+        }
+        if affected.is_empty() {
+            return Ok(());
+        }
+        affected.sort_unstable();
+        Err(NscError::IncompleteBatch(affected.join(", ")))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CompletedSlice {
     output_label: String,
@@ -73,8 +98,12 @@ struct CompletedSlice {
 
 #[derive(Debug, Clone)]
 enum CompletedSliceOutcome {
-    FinishedPromptOwned { terminal_message: String },
-    AttentionNeeded { reason: String },
+    FinishedPromptOwned {
+        terminal_markers: Option<TerminalResultMarkers>,
+    },
+    AttentionNeeded {
+        reason: String,
+    },
 }
 
 struct BatchExecutionContext<'a> {
@@ -107,7 +136,7 @@ pub async fn run(
                     return Err(err);
                 }
             };
-            run_flat_batch(
+            let summary = run_flat_batch(
                 &options,
                 &run_scope,
                 &base_ref,
@@ -117,7 +146,6 @@ pub async fn run(
                 output,
             )
             .await
-            .map(|_| ())
             .map_err(|failure| match failure {
                 BatchRunFailure::BeforeLaunch(err) => {
                     output.emit(OutputEvent::FatalStartupFailure {
@@ -131,7 +159,8 @@ pub async fn run(
                     });
                     err
                 }
-            })
+            })?;
+            summary.require_flat_success()
         }
         ScheduleMode::WaveDirs => {
             let wave_dirs = match discover_wave_dirs(&options.target_root) {
@@ -143,7 +172,17 @@ pub async fn run(
                     return Err(err);
                 }
             };
-            run_wave_root(&options, &run_scope, None, wave_dirs, client, output).await
+            let mut next_base_ref = None;
+            run_wave_root(
+                &options,
+                &run_scope,
+                None,
+                wave_dirs,
+                &mut next_base_ref,
+                client,
+                output,
+            )
+            .await
         }
         ScheduleMode::WaveRoots => run_program_root(&options, &run_scope, client, output).await,
     }
@@ -169,6 +208,8 @@ async fn run_program_root(
         total_wave_roots: wave_roots.len(),
     });
 
+    // Carry the verified commit across root boundaries just as we do between sibling batches.
+    let mut next_base_ref = None;
     for (index, wave_root) in wave_roots.iter().enumerate() {
         output.emit(OutputEvent::WaveRootStarting {
             index: index + 1,
@@ -194,6 +235,7 @@ async fn run_program_root(
             run_scope,
             Some(&wave_root.name),
             wave_dirs,
+            &mut next_base_ref,
             client,
             output,
         )
@@ -227,6 +269,7 @@ async fn run_wave_root(
     run_scope: &str,
     root_label_scope: Option<&str>,
     wave_dirs: Vec<WaveDir>,
+    next_base_ref: &mut Option<String>,
     client: &dyn AppServerClient,
     output: &mut dyn OutputSink,
 ) -> Result<()> {
@@ -234,7 +277,6 @@ async fn run_wave_root(
         total_wave_dirs: wave_dirs.len(),
     });
 
-    let mut next_base_ref: Option<String> = None;
     for (index, wave_dir) in wave_dirs.iter().enumerate() {
         output.emit(OutputEvent::WaveDirStarting {
             index: index + 1,
@@ -293,7 +335,7 @@ async fn run_wave_root(
                     name: &wave_dir.name,
                     result: TerminalResultKind::MergedSuccess.as_str(),
                 });
-                next_base_ref = Some(refreshed_base_ref);
+                *next_base_ref = Some(refreshed_base_ref);
             }
             Err(err) => {
                 output.emit(OutputEvent::WaveDirStopped {
@@ -347,18 +389,28 @@ async fn run_flat_batch(
     };
     let mut running = Vec::new();
     let mut completed_slices = Vec::new();
-    launch_available(
-        &context,
-        client,
-        output,
-        &mut pending,
-        &mut running,
-        &mut completed_slices,
-    )
-    .await
-    .map_err(|err| map_batch_run_failure(err, &running, &completed_slices))?;
-
-    while !running.is_empty() || !pending.is_empty() {
+    let mut launch_failure = None;
+    loop {
+        if launch_failure.is_none()
+            && let Err(err) = launch_available(
+                &context,
+                client,
+                output,
+                &mut pending,
+                &mut running,
+                &mut completed_slices,
+            )
+            .await
+        {
+            if !running.is_empty() {
+                output.emit(OutputEvent::Warning {
+                    message: &format!(
+                        "Cannot launch another slice: {err}. Waiting for active slices to finish."
+                    ),
+                });
+            }
+            launch_failure = Some(map_batch_run_failure(err, &running, &completed_slices));
+        }
         if running.is_empty() {
             break;
         }
@@ -370,17 +422,9 @@ async fn run_flat_batch(
             handle_terminal_result(&options.repo_root, run_scope, output, finished, result)
                 .map_err(BatchRunFailure::AfterLaunch)?,
         );
-
-        launch_available(
-            &context,
-            client,
-            output,
-            &mut pending,
-            &mut running,
-            &mut completed_slices,
-        )
-        .await
-        .map_err(|err| map_batch_run_failure(err, &running, &completed_slices))?;
+    }
+    if let Some(failure) = launch_failure {
+        return Err(failure);
     }
 
     Ok(FlatBatchRunSummary { completed_slices })
@@ -430,6 +474,7 @@ async fn launch_available(
             RecoveryState {
                 thread_id: None,
                 status: SliceStatus::Starting,
+                reason: None,
                 progress: None,
                 progress_updated_at: None,
                 terminal_markers: None,
@@ -460,6 +505,7 @@ async fn launch_available(
                     RecoveryState {
                         thread_id: Some(thread_id.clone()),
                         status: SliceStatus::Running,
+                        reason: None,
                         progress: None,
                         progress_updated_at: None,
                         terminal_markers: None,
@@ -484,6 +530,7 @@ async fn launch_available(
                 });
             }
             Err(err) => {
+                let reason = err.to_string();
                 write_recovery(
                     context.repo_root,
                     context.run_scope,
@@ -493,23 +540,22 @@ async fn launch_available(
                     RecoveryState {
                         thread_id: None,
                         status: SliceStatus::AttentionNeeded,
+                        reason: Some(reason.clone()),
                         progress: None,
                         progress_updated_at: None,
                         terminal_markers: None,
-                        completed_at: None,
+                        completed_at: Some(completed_at_now()?),
                     },
                 )?;
                 output.emit(OutputEvent::SliceNeedsAttention {
                     label: &candidate.output_label,
                     thread_id: None,
                     worktree_path: &worktree_path,
-                    reason: &err.to_string(),
+                    reason: &reason,
                 });
                 completed_slices.push(CompletedSlice {
                     output_label: candidate.output_label,
-                    outcome: CompletedSliceOutcome::AttentionNeeded {
-                        reason: err.to_string(),
-                    },
+                    outcome: CompletedSliceOutcome::AttentionNeeded { reason },
                 });
             }
         }
@@ -525,12 +571,7 @@ fn validate_candidates_against_base(
 ) -> Result<()> {
     for candidate in candidates {
         let repo_relative_path = repo_relative_slice_path(repo_root, &candidate.path)?;
-        if !base_ref_contains_repo_relative_path(repo_root, base_ref, &repo_relative_path)? {
-            return Err(NscError::SliceMissingOnExecutionBase {
-                slice_path: repo_relative_path,
-                base_ref: base_ref.to_string(),
-            });
-        }
+        validate_slice_on_base(repo_root, base_ref, &repo_relative_path)?;
     }
     Ok(())
 }
@@ -585,6 +626,7 @@ async fn wait_for_one(
                             RecoveryState {
                                 thread_id: Some(slice.thread_id.clone()),
                                 status: SliceStatus::Running,
+                                reason: None,
                                 progress: slice.latest_progress,
                                 progress_updated_at: slice.latest_progress_updated_at.clone(),
                                 terminal_markers: None,
@@ -606,6 +648,7 @@ async fn wait_for_one(
                             RecoveryState {
                                 thread_id: Some(slice.thread_id.clone()),
                                 status: SliceStatus::Running,
+                                reason: None,
                                 progress: slice.latest_progress,
                                 progress_updated_at: slice.latest_progress_updated_at.clone(),
                                 terminal_markers: None,
@@ -638,12 +681,10 @@ fn handle_terminal_result(
     finished: RunningSlice,
     result: Result<TerminalRunOutcome>,
 ) -> Result<CompletedSlice> {
-    match result {
+    let reason = match result {
         Ok(TerminalRunOutcome::FinishedPromptOwned { terminal_message }) => {
-            let terminal_markers = match parse_terminal_result_markers(&terminal_message) {
-                Ok(markers) => markers,
-                Err(NscError::InvalidTerminalResult(reason)) => {
-                    let reason = format!("invalid terminal result markers: {reason}");
+            match parse_terminal_result_markers(&terminal_message) {
+                Ok(terminal_markers) => {
                     write_recovery(
                         repo_root,
                         run_scope,
@@ -652,110 +693,62 @@ fn handle_terminal_result(
                         &finished.worktree_path,
                         RecoveryState {
                             thread_id: Some(finished.thread_id.clone()),
-                            status: SliceStatus::AttentionNeeded,
+                            status: SliceStatus::FinishedPromptOwned,
+                            reason: None,
                             progress: finished.latest_progress,
                             progress_updated_at: finished.latest_progress_updated_at,
-                            terminal_markers: None,
+                            terminal_markers: terminal_markers.clone(),
                             completed_at: Some(completed_at_now()?),
                         },
                     )?;
-                    output.emit(OutputEvent::SliceNeedsAttention {
+                    output.emit(OutputEvent::SliceFinishedNormally {
                         label: &finished.output_label,
-                        thread_id: Some(&finished.thread_id),
+                        thread_id: &finished.thread_id,
                         worktree_path: &finished.worktree_path,
-                        reason: &reason,
+                        terminal_message: &terminal_message,
+                        terminal_markers: terminal_markers.as_ref(),
                     });
                     return Ok(CompletedSlice {
                         output_label: finished.output_label,
-                        outcome: CompletedSliceOutcome::AttentionNeeded { reason },
+                        outcome: CompletedSliceOutcome::FinishedPromptOwned { terminal_markers },
                     });
                 }
+                Err(err @ NscError::InvalidTerminalResult(_)) => err.to_string(),
                 Err(err) => return Err(err),
-            };
-            write_recovery(
-                repo_root,
-                run_scope,
-                &finished.internal_label,
-                &finished.slice_file_path,
-                &finished.worktree_path,
-                RecoveryState {
-                    thread_id: Some(finished.thread_id.clone()),
-                    status: SliceStatus::FinishedPromptOwned,
-                    progress: finished.latest_progress,
-                    progress_updated_at: finished.latest_progress_updated_at,
-                    terminal_markers: terminal_markers.clone(),
-                    completed_at: Some(completed_at_now()?),
-                },
-            )?;
-            output.emit(OutputEvent::SliceFinishedNormally {
-                label: &finished.output_label,
-                terminal_message: &terminal_message,
-                terminal_markers: terminal_markers.as_ref(),
-            });
-            Ok(CompletedSlice {
-                output_label: finished.output_label,
-                outcome: CompletedSliceOutcome::FinishedPromptOwned { terminal_message },
-            })
+            }
         }
         Ok(TerminalRunOutcome::AttentionNeeded { reason })
         | Err(NscError::AppServer(reason))
-        | Err(NscError::Protocol(reason)) => {
-            write_recovery(
-                repo_root,
-                run_scope,
-                &finished.internal_label,
-                &finished.slice_file_path,
-                &finished.worktree_path,
-                RecoveryState {
-                    thread_id: Some(finished.thread_id.clone()),
-                    status: SliceStatus::AttentionNeeded,
-                    progress: finished.latest_progress,
-                    progress_updated_at: finished.latest_progress_updated_at,
-                    terminal_markers: None,
-                    completed_at: Some(completed_at_now()?),
-                },
-            )?;
-            output.emit(OutputEvent::SliceNeedsAttention {
-                label: &finished.output_label,
-                thread_id: Some(&finished.thread_id),
-                worktree_path: &finished.worktree_path,
-                reason: &reason,
-            });
-            Ok(CompletedSlice {
-                output_label: finished.output_label,
-                outcome: CompletedSliceOutcome::AttentionNeeded { reason },
-            })
-        }
-        Err(err) => {
-            write_recovery(
-                repo_root,
-                run_scope,
-                &finished.internal_label,
-                &finished.slice_file_path,
-                &finished.worktree_path,
-                RecoveryState {
-                    thread_id: Some(finished.thread_id.clone()),
-                    status: SliceStatus::AttentionNeeded,
-                    progress: finished.latest_progress,
-                    progress_updated_at: finished.latest_progress_updated_at,
-                    terminal_markers: None,
-                    completed_at: Some(completed_at_now()?),
-                },
-            )?;
-            output.emit(OutputEvent::SliceNeedsAttention {
-                label: &finished.output_label,
-                thread_id: Some(&finished.thread_id),
-                worktree_path: &finished.worktree_path,
-                reason: &err.to_string(),
-            });
-            Ok(CompletedSlice {
-                output_label: finished.output_label,
-                outcome: CompletedSliceOutcome::AttentionNeeded {
-                    reason: err.to_string(),
-                },
-            })
-        }
-    }
+        | Err(NscError::Protocol(reason)) => reason,
+        Err(err) => err.to_string(),
+    };
+
+    write_recovery(
+        repo_root,
+        run_scope,
+        &finished.internal_label,
+        &finished.slice_file_path,
+        &finished.worktree_path,
+        RecoveryState {
+            thread_id: Some(finished.thread_id.clone()),
+            status: SliceStatus::AttentionNeeded,
+            reason: Some(reason.clone()),
+            progress: finished.latest_progress,
+            progress_updated_at: finished.latest_progress_updated_at,
+            terminal_markers: None,
+            completed_at: Some(completed_at_now()?),
+        },
+    )?;
+    output.emit(OutputEvent::SliceNeedsAttention {
+        label: &finished.output_label,
+        thread_id: Some(&finished.thread_id),
+        worktree_path: &finished.worktree_path,
+        reason: &reason,
+    });
+    Ok(CompletedSlice {
+        output_label: finished.output_label,
+        outcome: CompletedSliceOutcome::AttentionNeeded { reason },
+    })
 }
 
 fn verify_wave_dir_unlock(
@@ -776,8 +769,8 @@ fn verify_wave_dir_unlock(
                     ),
                 });
             }
-            CompletedSliceOutcome::FinishedPromptOwned { terminal_message } => {
-                let Some(markers) = parse_terminal_result_markers(terminal_message)? else {
+            CompletedSliceOutcome::FinishedPromptOwned { terminal_markers } => {
+                let Some(markers) = terminal_markers else {
                     return Err(NscError::WaveDirUnlockFailed {
                         wave_dir: wave_dir_name.to_string(),
                         reason: format!(
@@ -805,13 +798,7 @@ fn verify_wave_dir_unlock(
                         ),
                     }
                 })?;
-                if markers.pr_number.is_none() {
-                    return Err(NscError::WaveDirUnlockFailed {
-                        wave_dir: wave_dir_name.to_string(),
-                        reason: format!("slice {} is missing NSC_PR", slice.output_label),
-                    });
-                }
-                if !origin_main_contains_commit(repo_root, merged_main_sha)? {
+                if !base_contains_commit(repo_root, &refreshed_base_ref, merged_main_sha)? {
                     return Err(NscError::WaveDirUnlockFailed {
                         wave_dir: wave_dir_name.to_string(),
                         reason: format!(
@@ -863,6 +850,7 @@ fn write_recovery(
             worktree_path: worktree_path.display().to_string(),
             thread_id: state.thread_id,
             status: state.status,
+            reason: state.reason,
             progress: state.progress,
             progress_updated_at: state.progress_updated_at,
             result,

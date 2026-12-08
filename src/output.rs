@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use crate::terminal_result::{DebugEvent, ProgressPhase, TerminalResultMarkers};
+use crate::terminal_result::{
+    DebugEvent, ProgressPhase, TerminalResultKind, TerminalResultMarkers,
+};
 
 const PROGRAM_HEADER: &str = concat!("Night Shift Coordinator v", env!("CARGO_PKG_VERSION"));
 
@@ -60,6 +62,8 @@ pub enum OutputEvent<'a> {
     },
     SliceFinishedNormally {
         label: &'a str,
+        thread_id: &'a str,
+        worktree_path: &'a Path,
         terminal_message: &'a str,
         terminal_markers: Option<&'a TerminalResultMarkers>,
     },
@@ -224,10 +228,20 @@ fn render_event_lines(
         }
         OutputEvent::SliceFinishedNormally {
             label,
+            thread_id,
+            worktree_path,
             terminal_message,
             terminal_markers,
         } => {
-            stdout_lines.push(format!("[{label}] finished normally"));
+            if terminal_markers
+                .is_some_and(|markers| markers.result != TerminalResultKind::MergedSuccess)
+            {
+                stdout_lines.push(format!("[{label}] needs attention"));
+                stdout_lines.push(format!("  thread_id: {thread_id}"));
+                stdout_lines.push(format!("  worktree: {}", worktree_path.display()));
+            } else {
+                stdout_lines.push(format!("[{label}] finished normally"));
+            }
             if let Some(markers) = terminal_markers {
                 let mut summary = format!("  result: {}", markers.result.as_display_str());
                 if let Some(pr_number) = markers.pr_number {
@@ -512,6 +526,8 @@ mod tests {
             true,
             OutputEvent::SliceFinishedNormally {
                 label: "01_slice",
+                thread_id: "thread-123",
+                worktree_path: Path::new("worktree"),
                 terminal_message: "done\nNSC_RESULT: MERGED_SUCCESS",
                 terminal_markers: Some(&TerminalResultMarkers {
                     result: TerminalResultKind::MergedSuccess,
@@ -529,6 +545,36 @@ mod tests {
                 "  result: merged_success pr=42 merged_main_sha=0123456789abcdef0123456789abcdef01234567"
                     .to_string(),
                 "  final_message: done\nNSC_RESULT: MERGED_SUCCESS".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn blocked_worker_shows_recovery_details_in_normal_mode() {
+        let rendered = render_event_lines(
+            OutputMode::Normal,
+            true,
+            OutputEvent::SliceFinishedNormally {
+                label: "01_slice",
+                thread_id: "thread-123",
+                worktree_path: Path::new("worktree"),
+                terminal_message: "Needs an owner decision.",
+                terminal_markers: Some(&TerminalResultMarkers {
+                    result: TerminalResultKind::Blocked,
+                    merged_main_sha: None,
+                    pr_number: None,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.0,
+            [
+                "[01_slice] needs attention",
+                "  thread_id: thread-123",
+                "  worktree: worktree",
+                "  result: blocked",
+                "  final_message: Needs an owner decision.",
             ]
         );
     }

@@ -55,6 +55,26 @@ fn rejects_malformed_pr() {
 }
 
 #[test]
+fn rejects_incomplete_merge_reports_and_zero_pr_numbers() {
+    for (fields, expected) in [
+        ("NSC_PR: 1", "missing NSC_MERGED_MAIN_SHA"),
+        (
+            "NSC_MERGED_MAIN_SHA: 0123456789abcdef0123456789abcdef01234567",
+            "missing NSC_PR",
+        ),
+        ("NSC_PR: 0", "invalid NSC_PR"),
+    ] {
+        let message = format!("NSC_RESULT: MERGED_SUCCESS\n{fields}");
+        assert!(
+            parse_terminal_result_markers(&message)
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+    }
+}
+
+#[test]
 fn parses_last_recognized_progress_marker_from_message() {
     let progress =
         parse_progress_marker("note\nNSC_PROGRESS: PLANNING\ntext\nNSC_PROGRESS: IMPLEMENTING\n");

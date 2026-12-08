@@ -13,6 +13,7 @@ fn writes_fixed_recovery_json_shape() {
         worktree_path: ".nsc/worktrees/run/01_slice".to_string(),
         thread_id: Some("thread-123".to_string()),
         status: SliceStatus::Running,
+        reason: None,
         progress: Some(ProgressPhase::Implementing),
         progress_updated_at: Some("2026-04-14T20:00:00Z".to_string()),
         result: None,
@@ -47,6 +48,7 @@ fn writes_terminal_metadata_when_present() {
         worktree_path: ".nsc/worktrees/run/01_slice".to_string(),
         thread_id: Some("thread-123".to_string()),
         status: SliceStatus::FinishedPromptOwned,
+        reason: None,
         progress: Some(ProgressPhase::WaitingForMerge),
         progress_updated_at: Some("2026-04-22T00:26:07Z".to_string()),
         result: Some(TerminalResultKind::MergedSuccess),
@@ -74,4 +76,28 @@ fn writes_terminal_metadata_when_present() {
             "completed_at": "2026-04-22T00:26:11Z"
         })
     );
+}
+
+#[test]
+fn replaces_previous_record_and_accepts_records_without_a_reason() {
+    let temp = TempDir::new().unwrap();
+    let mut record: RecoveryRecord = serde_json::from_value(serde_json::json!({
+        "slice_file_path": "slices/01_slice.md",
+        "worktree_path": ".nsc/worktrees/run/01_slice",
+        "thread_id": null,
+        "status": "starting"
+    }))
+    .unwrap();
+    assert!(record.reason.is_none());
+    let path = write_record(temp.path(), "run", "01_slice", &record).unwrap();
+    let previous = fs::File::open(&path).unwrap();
+
+    record.status = SliceStatus::AttentionNeeded;
+    record.reason = Some("Codex could not start".to_owned());
+    write_record(temp.path(), "run", "01_slice", &record).unwrap();
+
+    let old: RecoveryRecord = serde_json::from_reader(previous).unwrap();
+    assert_eq!(old.status, SliceStatus::Starting);
+    let current: RecoveryRecord = serde_json::from_reader(fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(current, record);
 }

@@ -83,6 +83,19 @@ fn builtin_prompt_contains_explicit_merge_gate_phrase() {
 }
 
 #[test]
+fn builtin_prompt_describes_planning_and_implementation_without_installed_skills() {
+    let instructions = BUILTIN_PROMPT_TEMPLATE
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(instructions.contains("Write a Markdown plan for this slice and review it"));
+    assert!(instructions.contains(
+        "run the required checks, inspect the diff, push the branch and open a pull request"
+    ));
+    assert!(instructions.contains("if this run has not already requested it for that head"));
+}
+
+#[test]
 fn builtin_prompt_requires_same_family_invariant_sweep_for_launcher_rows() {
     assert!(
         BUILTIN_PROMPT_TEMPLATE

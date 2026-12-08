@@ -19,19 +19,31 @@ You also need Git, Codex CLI with App Server support, and GitHub access for the 
 
 ## Run your first batch
 
-1. In the repository you want to work on, write one task per Markdown file in a folder such as `slices/`. Describe the change, its boundaries and how to verify it.
-2. Get those files onto `origin/main`. The coordinator fetches that branch and checks that every task exists at the commit it will use.
-3. From the target repository root, run:
+1. In the target repository, put each task in its own Markdown file under `slices/`. Give the worker a change it can verify. For example, `slices/01_cli_help.md` might say “Add a usage example to the help for the export command. Check that the example runs against the sample project. Leave the export format unchanged.”
+2. Commit the task files and get them onto `origin/main`. The coordinator discovers filenames in your checkout. Workers read the versions in the fetched commit.
+3. From the root of the target repository, start the batch.
 
 ```sh
 nsc run slices/
 ```
 
-Use a flat batch for independent tasks. Up to three can run at once, so choose tasks that can safely land together. For work that must land in order, group tasks into numbered batches and use `--schedule wave-dirs`. The next batch starts only after every task in the previous batch reports a merge that the coordinator can verify on `origin/main`.
+| If your tasks… | Run |
+| --- | --- |
+| Can land independently | `nsc run slices/` |
+| Must land in a particular order | `nsc run waves/ --schedule wave-dirs` with a `batchNN_name` folder for each group |
+| Already span several ordered groups | `nsc run program/ --schedule wave-roots` with a `waveNN_name` folder for each group of batches |
 
-## When a task stops
+Up to three tasks run at once within a batch. In ordered runs, every task in one batch must report a merge that the coordinator can verify before the next batch starts. Use `nsc debug` in place of `nsc run` to see worker progress.
 
-Look for `needs attention` in the output. The coordinator records the worktree and Codex thread ID when available under `.nsc/recovery/`. Inspect the worktree, then use `codex resume <thread_id>` to continue manually. For more detail during a run, use `nsc debug slices/`.
+## Read the result
+
+Look for `needs attention` beside a task name. The output shows the worker's result or the cause of the failure. A flat run finishes the other independent tasks and exits with status 1 if any task needs attention. In an ordered run, a failed batch stops the schedule.
+
+Each launched task has a record under `.nsc/recovery/` with the worktree path and, once Codex has created a thread, its ID. To continue a session manually, open the recorded worktree and run the following command.
+
+```sh
+codex resume <thread_id>
+```
 
 <details>
 <summary>Scheduling examples, worker settings and recovery reference</summary>
@@ -106,8 +118,10 @@ These rules define the shipped behavior:
   worktrees from that frozen execution truth
 - prepared slice files must already exist on the repository state NSC executes
   from
-- once NSC discovers work for a run, treat that discovery as frozen for that
-  run
+- NSC lists wave roots and their batches as it enters each level. It fixes
+  the list of task files when it enters a batch, before launching any worker
+- the next ordered batch starts at the same commit used to verify the previous
+  batch, including when the next batch belongs to another wave root
 - `NSC_RESULT:` lines are authoritative for ordered unlock behavior
 - `NSC_PROGRESS:` and `NSC_EVENT:` lines are informational only
 - NSC does not copy or rewrite slice files to compensate for incomplete input
@@ -120,8 +134,9 @@ NSC keeps slice input intentionally light.
 - flat mode treats every non-empty `*.md` file in the target folder as a slice
   candidate
 - unreadable or empty slice files fail fast before launch
-- if a discovered slice file is missing from the execution base, NSC stops
-  before launch
+- each candidate must also be a regular file containing at least one byte in
+  the fetched commit. A missing path, empty file, directory or symbolic link
+  there stops the entire batch before any worker starts
 
 Minimal slice example:
 
@@ -142,13 +157,16 @@ NSC ships with one built-in single-slice prompt in [NSC_PROMPT.md](NSC_PROMPT.md
 By default, NSC:
 
 - uses that built-in prompt
-- starts Codex App Server turns with model `gpt-5.4`
+- uses the model and shell environment policy from your Codex configuration
 - sets reasoning effort to `high`
 - passes the assigned slice file path as a repo-relative path
 - tells the worker to read that exact slice file before acting
 - follows a bounded single-slice workflow with planning, implementation,
   validation, PR creation, explicit Codex review request, review polling, and
   merge gating
+
+The prompt includes its planning and implementation instructions. The named
+workflow skills are optional.
 
 That default flow assumes the target repository environment can create pull
 requests, post `@codex review` on the PR, inspect GitHub Codex review state,
@@ -175,7 +193,7 @@ Required machine-readable lines for merged success:
 ```text
 NSC_RESULT: MERGED_SUCCESS
 NSC_MERGED_MAIN_SHA: <40-hex-sha>
-NSC_PR: <number>
+NSC_PR: <positive PR number>
 ```
 
 Common non-success lines:
@@ -252,11 +270,11 @@ Starting 1 slices: 01_vendor_bin_phpunit
 
 Operator-facing meanings:
 
-- `finished normally`: the App Server turn completed and NSC captured the final
-  prompt-owned terminal message
-- `needs attention`: launch, runtime, protocol, or timeout handling did not
-  complete normally, including long app-server protocol silence after a slice
-  already started
+- `finished normally` indicates a reported merge or a completed turn that supplied
+  no result markers. In flat mode, inspect the final message for the outcome of
+  a turn without markers. Only ordered runs verify merge ancestry.
+- `needs attention` identifies a worker that reported `BLOCKED`, `STOPPED` or
+  `MANUAL_FOLLOWUP`, a malformed merge report, or a launch or runtime failure.
 - `Starting wave-dir` / `Wave-dir finished` / `Wave-dir stopped`: ordered
   `wave-dirs` progress
 - `Starting wave root` / `Wave root finished` / `Wave root stopped`: ordered
@@ -286,6 +304,7 @@ Recovery JSON stays intentionally small. It stores:
 - `worktree_path`
 - `thread_id`
 - `status`
+- optional `reason` with the diagnostic for `attention_needed`
 - optional `progress` as the last observed informational progress marker
 - optional `progress_updated_at` for the last observed progress marker change
 - optional `result`
@@ -296,22 +315,15 @@ Recovery JSON stays intentionally small. It stores:
 
 This is for manual recovery only. It is not a restart system.
 
-For finished slices, terminal truth is the finished status plus any parsed
-terminal-result metadata above. `progress` remains informational only and may
-still show the last observed phase such as `waiting_for_merge`.
-Malformed terminal markers from an otherwise finished prompt-owned turn are
-reported as `needs attention` and persist terminal recovery breadcrumbs rather
-than leaving stale running state behind. The same applies when a started slice
-goes silent at the app-server protocol layer and NSC converts that stall into a
-terminal `needs attention` outcome.
+A completed turn has status `finished_prompt_owned`. Check its `result` to see
+whether it merged or needs further work. A launch failure, timeout, or malformed
+result has status `attention_needed` with a reason and a completion time.
+`progress` records the last phase the worker reported. It can still say
+`waiting_for_merge` after completion.
 
-When a slice needs attention, NSC surfaces the slice label, reason, worktree
-path, and thread id when available. That is enough context to inspect the
-worktree and, when appropriate, resume the thread manually:
-
-```bash
-codex resume <thread_id>
-```
+NSC replaces each recovery record atomically so another process can read it
+while the run is active. Codex stores the thread history needed for manual
+recovery. A failure before Codex creates a thread has no thread ID.
 
 ## Failure Model
 
@@ -326,12 +338,20 @@ Startup failures include:
 
 Mid-run attention states include:
 
-- App Server timeout
-- App Server protocol failure
-- launch failure
+- a startup stage (`initialize`, `thread/start` or `turn/start`) takes over 15 minutes
+- a running turn produces no protocol notifications for 15 minutes or exceeds eight hours
+- Codex rejects a request, reports a failed turn, or exits unexpectedly
+
+If NSC cannot create a later worktree, it stops launching queued work and waits
+for active workers to finish before returning the error.
 
 Ordered modes stop before the next unit starts if the current unit does not
 satisfy the merged-success contract.
+
+A flat batch exits with status 0 when all workers finish successfully. A
+custom prompt may finish a flat task without result markers. A worker that
+explicitly reports a stop or requires attention makes the batch exit with
+status 1. Ordered runs also require a complete merge report for every task.
 
 ## Current Limits
 
