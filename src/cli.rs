@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
-#[command(name = "nsc")]
+#[command(name = "nsc", version)]
 #[command(about = "Supervise prepared Night Shift slice execution")]
 pub struct Cli {
     #[command(subcommand)]

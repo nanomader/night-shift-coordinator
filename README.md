@@ -6,7 +6,14 @@ Night Shift Coordinator (`nsc`) runs a set of tasks you have already written. Ea
 
 ## Install
 
-On macOS or Linux, install from source with Rust and Cargo:
+On macOS or Linux with Homebrew, install the CLI from the public tap.
+
+```sh
+brew install nanomader/tap/night-shift-coordinator
+nsc --version
+```
+
+The formula builds the tagged source with Rust. For a manual installation with Rust and Cargo, run the following commands.
 
 ```sh
 git clone https://github.com/nanomader/night-shift-coordinator.git
@@ -236,7 +243,7 @@ is still running.
 Typical normal output:
 
 ```text
-Night Shift Coordinator v0.1.0
+Night Shift Coordinator v0.2.0
 
 Found 5 slices in folder
 Starting 3 slices: 01_auth_cleanup, 02_docs_pass, 03_runner_fix
@@ -253,7 +260,7 @@ Starting 3 slices: 01_auth_cleanup, 02_docs_pass, 03_runner_fix
 Typical debug output:
 
 ```text
-Night Shift Coordinator v0.1.0
+Night Shift Coordinator v0.2.0
 
 Found 1 slices in folder
 Starting 1 slices: 01_vendor_bin_phpunit

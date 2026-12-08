@@ -1,105 +1,47 @@
 # Releasing NSC
 
-This file is the release checklist for Night Shift Coordinator.
+1. On `main`, update the package version in `Cargo.toml` and `Cargo.lock`.
+   Confirm that the proposed tag is available and the intended changes are committed.
+2. Run the tests and install the CLI from source. Check that the installed
+   version matches the release and that the help lists both `run` and `debug`.
 
-Use it when you are preparing a tagged GitHub release or handing a version to
-the separate Homebrew tap.
+   ```sh
+   cargo fmt --check
+   cargo test --locked
+   install_root=$(mktemp -d)
+   cargo install --path . --locked --root "$install_root"
+   "$install_root/bin/nsc" --version
+   "$install_root/bin/nsc" --help
+   ```
 
-## Before You Start
+3. Push the release commit and confirm CI passes on macOS and Ubuntu. Tag that
+   commit. Set `tag` to the version being released in the commands below.
 
-- work from `main`
-- make sure tracked files are committed
-- make sure `Cargo.toml` has the version you want to release
+   ```sh
+   tag=v0.2.0
+   git tag "$tag"
+   git push origin "$tag"
+   ```
 
-## Required Validation
+4. Download the public source archive and calculate its SHA256.
 
-Run these commands before you create a tag:
+   ```sh
+   archive="$install_root/$tag.tar.gz"
+   curl --fail --location "https://github.com/nanomader/night-shift-coordinator/archive/refs/tags/$tag.tar.gz" --output "$archive"
+   shasum -a 256 "$archive"
+   ```
 
-```bash
-cargo fmt --check
-cargo test --quiet
-cargo install --path . --locked --root /tmp/nsc-release-smoke
-/tmp/nsc-release-smoke/bin/nsc --help
-```
+5. Update the source URL and checksum in the [tap formula](https://github.com/nanomader/homebrew-tap/blob/main/Formula/night-shift-coordinator.rb).
+   Commit and push the formula to the tap before publishing the GitHub release.
+6. Publish the release with notes covering operator visible changes.
 
-If any command fails, stop and fix that first.
+   ```sh
+   gh release create "$tag" --verify-tag --title "$tag" --notes-file release-notes.md
+   ```
 
-## Create The Tag
+7. Check the **Homebrew release** workflow for the published tag. It installs
+   from the public tap on macOS and Linux, runs the formula test, and compares
+   the installed version with the release tag. Remove the temporary installation
+   directory after verification.
 
-NSC tags use the form `vX.Y.Z`.
-
-Example for version `0.1.0`:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-## Publish The GitHub Release
-
-After the tag is pushed, create the GitHub release:
-
-```bash
-gh release create v0.1.0 --title "v0.1.0" --generate-notes
-```
-
-Replace `0.1.0` with the real version each time.
-
-## Homebrew Tap Handoff
-
-The tap should build from the tagged source archive, not from a prebuilt NSC
-binary.
-
-Tagged source tarball URL pattern:
-
-```text
-https://github.com/nanomader/night-shift-coordinator/archive/refs/tags/vX.Y.Z.tar.gz
-```
-
-Checksum commands:
-
-- macOS:
-
-```bash
-curl -L https://github.com/nanomader/night-shift-coordinator/archive/refs/tags/v0.1.0.tar.gz -o /tmp/nsc.tar.gz
-shasum -a 256 /tmp/nsc.tar.gz
-```
-
-- Linux:
-
-```bash
-curl -L https://github.com/nanomader/night-shift-coordinator/archive/refs/tags/v0.1.0.tar.gz -o /tmp/nsc.tar.gz
-sha256sum /tmp/nsc.tar.gz
-```
-
-Repo-side values the tap maintainer will need:
-
-- package name: `night-shift-coordinator`
-- binary name: `nsc`
-- description: `Local Rust CLI for supervising prepared Night Shift slice execution`
-- homepage: `https://github.com/nanomader/night-shift-coordinator`
-- license: `Apache-2.0`
-- smoke test: `nsc --help`
-- help output check string: `Supervise prepared Night Shift slice execution`
-
-Runtime requirements that Homebrew will not install for the operator:
-
-- `git`
-- `codex` with App Server support
-- GitHub access for the default built-in prompt flow
-
-For the full handoff note, see [docs/homebrew-tap.md](docs/homebrew-tap.md).
-
-## Bad Release Rollback
-
-If you created a bad tag before anyone depends on it, remove the GitHub release
-and the tag:
-
-```bash
-gh release delete v0.1.0 --yes
-git push origin :refs/tags/v0.1.0
-git tag -d v0.1.0
-```
-
-If the bad version is already in use, prefer a new patch release instead of
-rewriting history.
+For installation and upgrade commands, see [Homebrew distribution](docs/homebrew-tap.md).

@@ -1,6 +1,6 @@
 [package]
 name = "night-shift-coordinator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Local Rust CLI for supervising prepared Night Shift slice execution"
 license = "Apache-2.0"
